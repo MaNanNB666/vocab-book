@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="离线单词本：130 个笔记本单词带录音发音，背词、听写、错题本，断网也能用。">
+<meta name="description" content="离线单词本：130 个笔记本单词带录音发音，背词、听写、错题本，还能从相册导入照片自动识别新词，断网也能用。">
 <link rel="icon" href="data:,">
 <title>单词本 · 离线版</title>
 <style>
@@ -131,6 +131,33 @@ section.pad{padding-top:20px}
   bottom:calc(16px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
   background:var(--text);color:var(--bg);border-radius:999px;padding:12px 20px;
   text-align:center;font-size:14px;font-weight:500;box-shadow:0 8px 24px rgba(0,0,0,.25);display:none}
+.ocrpanel{margin-top:12px;border:1px solid var(--border);background:var(--surface);
+  border-radius:16px;padding:16px}
+.ocrpanel h2{font-size:16px;margin:0}
+.ocrpanel p{font-size:14px;color:var(--dim);line-height:1.65;margin:8px 0 0}
+.ocrpanel .row{flex-wrap:wrap}
+.ocrpanel .btn{flex:1 1 140px;min-height:44px;font-size:15px}
+.btn[disabled]{opacity:.45;cursor:default}
+.ocrthumbs{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.ocrthumbs img{width:72px;height:72px;object-fit:cover;border-radius:12px;border:1px solid var(--border)}
+.ocrstatus{font-size:14px;color:var(--dim);margin-top:12px;font-variant-numeric:tabular-nums}
+.ocrrow{display:grid;grid-template-columns:28px 1fr auto auto;gap:8px;align-items:center;
+  padding:10px 0;border-bottom:1px solid var(--border)}
+.ocrrow.off{opacity:.45}
+.ocrrow input[type=checkbox]{width:20px;height:20px;accent-color:#d93a2b;margin:0}
+.ocrrow input[type=text]{width:100%;min-width:0;min-height:40px;border-radius:10px;
+  border:1px solid var(--border);background:var(--bg);padding:0 10px;font-size:16px;outline:none}
+.ocrrow input[type=text]:focus{border-color:var(--text)}
+.ocrrow .zhcell{grid-column:2/5}
+.ocrrow .duptag{grid-column:2/5;font-size:13px;color:var(--accent)}
+.ocrstar{width:36px;height:40px;font-size:17px;color:var(--border);border-radius:999px}
+.ocrstar.on{color:var(--accent)}
+.ocrdel{min-height:40px;padding:0 8px;font-size:14px;color:var(--dim);border-radius:999px}
+.ocrraw{margin-top:14px;font-size:14px;color:var(--dim)}
+.ocrraw summary{min-height:36px;cursor:pointer}
+.ocrraw pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);
+  border:1px solid var(--border);border-radius:12px;padding:12px;font-size:13px;
+  line-height:1.6;color:var(--text);max-height:240px;overflow:auto}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 </style>
 </head>
@@ -140,6 +167,8 @@ section.pad{padding-top:20px}
 <main id="app"></main>
 <p id="toast" role="alert"></p>
 <input type="file" id="importFile" accept="application/json,.json" class="sr" aria-label="导入备份文件">
+<input type="file" id="photoFile" accept="image/*" multiple class="sr" aria-label="从相册选择单词照片">
+<input type="file" id="cameraFile" accept="image/*" capture="environment" class="sr" aria-label="拍照识别单词">
 
 <script>
 "use strict";
@@ -264,6 +293,9 @@ var tab = "notebook";
 var nb = { query:"", filter:"all", showAdd:false, editingId:null, confirmDeleteId:null, notice:"", confirmReset:false };
 var study = { scope:"all", direction:"en-zh", auto:true, deck:null, index:0, revealed:false, known:0, unknown:0, lock:false };
 var dict = { scope:"all", deck:null, index:0, input:"", checked:null, right:0, wrong:0, error:"", lock:false };
+/* photo import: status idle|intro|working|review|error */
+var ocr = { status:"idle", statusText:"", pct:0, items:[], rawText:"", error:"",
+            thumbs:[], worker:null, cancelled:false, notice:"" };
 
 function recordResult(id, correct){
   var w = byId(id); if(!w) return;
@@ -315,6 +347,58 @@ function wordForm(initial, submitLabel){
     '</div></form>';
 }
 
+function ocrHTML(){
+  var html = '<section class="ocrpanel" aria-label="相册导入识别"><h2>相册导入 · 识别单词</h2>';
+  if(ocr.status==="intro" || ocr.status==="error"){
+    html += '<p>选笔记本或单词表的照片（可多选），自动认出英文和中文意思，识别完先逐条核对、改错，再加入单词本。照片只在这台设备上识别，不上传；第一次用要联网下载约 5MB 识别包，之后会快很多。手写字认得不一定准，拍正、光线足、字迹清楚效果最好。</p>';
+    if(ocr.error) html += '<p class="err" role="alert">'+esc(ocr.error)+'</p>';
+    html += '<div class="row mt3"><button type="button" class="btn btn-dark" data-act="pick-photo">从相册选照片</button>' +
+      '<button type="button" class="btn btn-line" data-act="pick-camera">直接拍照</button></div>';
+  }
+  if(ocr.thumbs.length && ocr.status!=="intro"){
+    html += '<div class="ocrthumbs">' + ocr.thumbs.map(function(u){
+      return '<img src="'+esc(u)+'" alt="待识别的照片">';
+    }).join("") + '</div>';
+  }
+  if(ocr.status==="working"){
+    html += '<p class="ocrstatus" role="status">'+esc(ocr.statusText)+'</p>' +
+      '<div class="progresswrap" style="margin-top:8px"><div class="bar" role="progressbar" aria-valuenow="'+ocr.pct+
+      '" aria-valuemin="0" aria-valuemax="100" aria-label="识别进度"><i style="width:'+ocr.pct+'%"></i></div>' +
+      '<p class="pnum">'+ocr.pct+'%</p></div>' +
+      '<div class="row mt3"><button type="button" class="btn btn-line" data-act="ocr-cancel">取消识别</button></div>';
+  }
+  if(ocr.status==="review"){
+    var selN = ocr.items.filter(function(it){ return it.include; }).length;
+    html += '<p>认出 '+ocr.items.length+' 条。逐条核对：改错字、取消勾选不要的，★ 是重点词；中文空着的补上再加入。</p>';
+    if(ocr.notice) html += '<p class="notice" role="status">'+esc(ocr.notice)+'</p>';
+    if(!ocr.items.length)
+      html += '<p class="err" role="alert">这张照片没认出单词。换一张拍得更正、更清楚的，或者看下面的识别原文，手动加词。</p>';
+    html += ocr.items.map(function(it, i){
+      return '<div class="ocrrow'+(it.include?"":" off")+'">' +
+        '<input type="checkbox" data-ocr-include="'+i+'"'+(it.include?" checked":"")+
+          ' aria-label="加入第 '+(i+1)+' 条">' +
+        '<input type="text" class="headword" data-ocr-field="english" data-idx="'+i+'" value="'+esc(it.english)+
+          '" placeholder="英文" autocapitalize="none" autocorrect="off" maxlength="120" aria-label="第 '+(i+1)+' 条英文">' +
+        '<button type="button" class="ocrstar'+(it.starred?" on":"")+'" data-act="ocr-star" data-idx="'+i+
+          '" aria-pressed="'+it.starred+'" aria-label="第 '+(i+1)+' 条标为重点词">★</button>' +
+        '<button type="button" class="ocrdel" data-act="ocr-del" data-idx="'+i+
+          '" aria-label="删掉第 '+(i+1)+' 条">删</button>' +
+        '<input type="text" class="zhcell" data-ocr-field="chinese" data-idx="'+i+'" value="'+esc(it.chinese)+
+          '" placeholder="中文意思（没认出，自己补）" maxlength="120" aria-label="第 '+(i+1)+' 条中文意思">' +
+        (it.dup ? '<span class="duptag">单词本里已经有这个词，默认不重复加</span>' : '') +
+        '</div>';
+    }).join("");
+    html += '<div class="row mt3"><button type="button" class="btn btn-line" data-act="ocr-add-row">+ 手动补一条</button>' +
+      '<button type="button" class="btn btn-line" data-act="pick-photo">再选照片识别</button></div>' +
+      '<div class="row mt3"><button type="button" class="btn btn-dark" id="ocrAddBtn" data-act="ocr-add"'+
+      (selN?"":" disabled")+'>加入选中的 '+selN+' 个词</button>' +
+      '<button type="button" class="btn btn-line" data-act="ocr-close">放弃这次识别</button></div>';
+    if(ocr.rawText)
+      html += '<details class="ocrraw"><summary>查看识别原文（核对有没有漏词）</summary><pre>'+esc(ocr.rawText)+'</pre></details>';
+  }
+  return html + '</section>';
+}
+
 function notebookHTML(){
   var starredN = words.filter(function(w){return w.starred;}).length;
   var wrongN = words.filter(function(w){return w.inWrong;}).length;
@@ -331,8 +415,11 @@ function notebookHTML(){
 
   html += '<section aria-label="单词列表"><div class="searchrow">' +
     '<input id="search" aria-label="搜索单词或中文意思" placeholder="搜索英文或中文" value="'+esc(nb.query)+'">' +
-    '<button type="button" class="addbtn" data-act="toggle-add" aria-expanded="'+nb.showAdd+'">'+(nb.showAdd?"收起":"+ 加新词")+'</button></div>';
+    '<button type="button" class="addbtn" data-act="toggle-add" aria-expanded="'+nb.showAdd+'">'+(nb.showAdd?"收起":"+ 加新词")+'</button></div>' +
+    '<div class="row" style="margin-top:10px"><button type="button" class="btn btn-line" style="min-height:44px;font-size:15px" data-act="toggle-ocr" aria-expanded="'+(ocr.status!=="idle")+'">'+
+    (ocr.status==="idle"?"从相册导入照片，自动识别单词":"收起相册导入")+'</button></div>';
   if(nb.showAdd) html += wordForm(null, "加进单词本");
+  if(ocr.status!=="idle") html += ocrHTML();
   if(nb.notice) html += '<p class="notice" role="status">'+esc(nb.notice)+'</p>';
 
   var filters = [["all","全部"],["starred","★ 重点"],["wrong","错题"],
@@ -546,6 +633,233 @@ function goTab(next){
   window.scrollTo(0,0);
 }
 
+/* ---------- photo import: on-device OCR (Tesseract.js, loaded on demand) ---------- */
+function cleanOcrEnglish(s){
+  s = s.replace(/\[[^\]]*\]/g, " ").replace(/\([^)]*[ɪəʃʒθðŋæɑɔʊʌɜˈˌ][^)]*\)/g, " ")
+       .replace(/\/[^\/]*[ɪəʃʒθðŋæɑɔʊʌɜˈˌ][^\/]*\//g, " ");
+  s = s.replace(/\.{2,}/g, "…").replace(/[^A-Za-z'’\-/… ]/g, " ");
+  var tokens = s.split(/\s+/).filter(Boolean).filter(function(t){
+    return /[A-Za-z]/.test(t) && !/[ɪəʃʒθðŋæɑɔʊʌɜ]/.test(t);
+  });
+  var pos = /^(n|v|vt|vi|adj|adv|prep|conj|pron|art|num|int|aux|pl|sing)$/i;
+  while(tokens.length>1 && pos.test(tokens[tokens.length-1].replace(/\.$/, ""))) tokens.pop();
+  return tokens.join(" ").replace(/^[-/… ]+|[-/… ]+$/g, "").trim().toLowerCase();
+}
+function cleanOcrChinese(s){
+  return s.replace(/\s+/g, "").replace(/^[，。、；：·:;,.]+/, "")
+          .replace(/[A-Za-z0-9]+$/, "").trim();
+}
+function parseOcrText(text){
+  var items = [], pendingEn = [];
+  String(text||"").split(/\r?\n/).forEach(function(raw){
+    var line = raw.trim()
+      .replace(/^[•·\-–—*]+\s*/, "")
+      .replace(/^\d{1,3}\s*[.、)）:：]\s*/, "");
+    if(!line) return;
+    var starred = /[★☆]/.test(line);
+    line = line.replace(/[★☆]/g, " ").trim();
+    var cjkAt = line.search(/[一-鿿]/);
+    var en = cleanOcrEnglish(cjkAt>=0 ? line.slice(0, cjkAt) : line);
+    var zh = cjkAt>=0 ? cleanOcrChinese(line.slice(cjkAt)) : "";
+    var letters = en.replace(/[^A-Za-z]/g, "");
+    var enOk = letters.length>=2 &&
+      !(zh==="" && /^(unit|page|lesson|vocabulary|words?|english)$/i.test(en)) &&
+      !(zh==="" && en.indexOf(" ")<0 && letters.length>=3 && !/[aeiouy]/i.test(letters));
+    if(enOk && zh){
+      items.push({english:en, chinese:zh, starred:starred});
+    } else if(enOk){
+      pendingEn.push({english:en, chinese:"", starred:starred});
+    } else if(zh && pendingEn.length){
+      /* two-column layout: english block first, chinese block after */
+      var p = pendingEn.shift();
+      p.chinese = zh;
+      items.push(p);
+    }
+  });
+  pendingEn.forEach(function(p){ items.push(p); });
+  var seen = {}, out = [];
+  items.forEach(function(it){
+    var key = it.english.toLowerCase();
+    if(seen[key]){
+      if(!seen[key].chinese && it.chinese) seen[key].chinese = it.chinese;
+      if(it.starred) seen[key].starred = true;
+      return;
+    }
+    seen[key] = it; out.push(it);
+  });
+  return out;
+}
+var tesseractLoading = null;
+function loadTesseract(){
+  if(window.Tesseract) return Promise.resolve();
+  if(tesseractLoading) return tesseractLoading;
+  tesseractLoading = new Promise(function(resolve, reject){
+    var s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
+    s.onload = function(){ window.Tesseract ? resolve() : reject(new Error("load")); };
+    s.onerror = function(){ tesseractLoading = null; reject(new Error("load")); };
+    document.head.appendChild(s);
+  });
+  return tesseractLoading;
+}
+function imageToCanvas(file){
+  function draw(src, w, h){
+    var scale = Math.min(1, 2400/Math.max(w, h));
+    if(w*scale < 1600) scale = Math.min(2, 2000/w);
+    var c = document.createElement("canvas");
+    c.width = Math.round(w*scale); c.height = Math.round(h*scale);
+    var ctx = c.getContext("2d");
+    ctx.drawImage(src, 0, 0, c.width, c.height);
+    try{
+      var img = ctx.getImageData(0, 0, c.width, c.height), d = img.data;
+      for(var i=0;i<d.length;i+=4){
+        var g = 0.299*d[i] + 0.587*d[i+1] + 0.114*d[i+2];
+        g = Math.max(0, Math.min(255, (g-128)*1.25 + 128));
+        d[i] = d[i+1] = d[i+2] = g;
+      }
+      ctx.putImageData(img, 0, 0);
+    }catch(e){}
+    return c;
+  }
+  if(window.createImageBitmap){
+    return createImageBitmap(file, {imageOrientation:"from-image"})
+      .catch(function(){ return createImageBitmap(file); })
+      .then(function(bmp){ var c = draw(bmp, bmp.width, bmp.height); if(bmp.close) bmp.close(); return c; });
+  }
+  return new Promise(function(resolve, reject){
+    var url = URL.createObjectURL(file), img = new Image();
+    img.onload = function(){ var c = draw(img, img.naturalWidth, img.naturalHeight);
+      URL.revokeObjectURL(url); resolve(c); };
+    img.onerror = function(){ URL.revokeObjectURL(url); reject(new Error("image")); };
+    img.src = url;
+  });
+}
+function ocrProgress(text, pct){
+  var rounded = Math.max(0, Math.min(100, Math.round(pct)));
+  if(ocr.statusText===text && ocr.pct===rounded) return;
+  ocr.statusText = text; ocr.pct = rounded;
+  if(tab==="notebook") render();
+}
+function closeOcr(){
+  if(ocr.worker){ try{ ocr.worker.terminate(); }catch(e){} }
+  ocr.thumbs.forEach(function(u){ URL.revokeObjectURL(u); });
+  ocr = { status:"idle", statusText:"", pct:0, items:[], rawText:"", error:"",
+          thumbs:[], worker:null, cancelled:false, notice:"" };
+}
+function startOcr(files){
+  var list = Array.prototype.slice.call(files||[]).filter(function(f){
+    return !f.type || f.type.indexOf("image/")===0;
+  });
+  if(!list.length){ toast("没选到照片，再试一次。"); return; }
+  if(list.length>10) list = list.slice(0, 10);
+  ocr.thumbs.forEach(function(u){ URL.revokeObjectURL(u); });
+  ocr.status = "working"; ocr.error = ""; ocr.notice = "";
+  ocr.items = []; ocr.rawText = ""; ocr.cancelled = false;
+  ocr.thumbs = list.map(function(f){ return URL.createObjectURL(f); });
+  ocrProgress(navigator.onLine ? "正在准备识别引擎…" : "离线时下载不了识别引擎，先连上网再试。", 2);
+  if(!navigator.onLine && !window.Tesseract){
+    ocr.status = "error";
+    ocr.error = "现在是离线状态，识别引擎下载不下来。连上网后再选照片；手动加词离线照常能用。";
+    render(); return;
+  }
+  var phase = "engine", current = 0;
+  function logger(m){
+    if(ocr.cancelled) return;
+    var p = typeof m.progress==="number" ? m.progress : 0;
+    if(m.status==="recognizing text"){
+      phase = "recognize";
+      ocrProgress("正在识别第 "+(current+1)+" / "+list.length+" 张照片…",
+        30 + 70*((current+p)/list.length));
+    } else if(phase==="engine"){
+      var label = m.status==="loading language traineddata"
+        ? "正在下载中英文识别包（第一次比较慢）…"
+        : "正在准备识别引擎…";
+      ocrProgress(label, 2 + 26*p);
+    }
+  }
+  loadTesseract().then(function(){
+    if(ocr.cancelled) throw new Error("cancelled");
+    return window.Tesseract.createWorker(["eng", "chi_sim"], 1, {logger:logger});
+  }).then(function(worker){
+    ocr.worker = worker;
+    if(ocr.cancelled) throw new Error("cancelled");
+    return worker.setParameters({tessedit_pageseg_mode:"6", preserve_interword_spaces:"1"})
+      .catch(function(){})
+      .then(function(){ return worker; });
+  }).then(function(worker){
+    var texts = [];
+    var chain = Promise.resolve();
+    list.forEach(function(file, i){
+      chain = chain.then(function(){
+        if(ocr.cancelled) throw new Error("cancelled");
+        current = i;
+        ocrProgress("正在识别第 "+(i+1)+" / "+list.length+" 张照片…", 30 + 70*(i/list.length));
+        return imageToCanvas(file).then(function(canvas){
+          return worker.recognize(canvas);
+        }).then(function(res){
+          texts.push(res && res.data ? res.data.text : "");
+        });
+      });
+    });
+    return chain.then(function(){ return texts; });
+  }).then(function(texts){
+    if(ocr.worker){ try{ ocr.worker.terminate(); }catch(e){} ocr.worker = null; }
+    if(ocr.cancelled) return;
+    ocr.rawText = texts.join("\n").trim();
+    var existing = {};
+    words.forEach(function(w){ existing[w.english.toLowerCase()] = true; });
+    ocr.items = parseOcrText(ocr.rawText).map(function(it){
+      it.dup = !!existing[it.english.toLowerCase()];
+      it.include = !it.dup;
+      return it;
+    });
+    ocr.status = "review";
+    render();
+    var panel = document.querySelector(".ocrpanel");
+    if(panel) panel.scrollIntoView({behavior:"smooth", block:"start"});
+  }).catch(function(err){
+    if(ocr.worker){ try{ ocr.worker.terminate(); }catch(e){} ocr.worker = null; }
+    if(ocr.cancelled || (err && err.message==="cancelled")) return;
+    ocr.status = "error";
+    ocr.error = "识别没成功：可能是网络不稳、识别包没下载完，或者这张照片读不了。连上网再选一次照片试试。";
+    render();
+  });
+}
+function addOcrItems(){
+  var nextId = words.reduce(function(m,w){ return Math.max(m,w.id); }, 0);
+  var existing = {};
+  words.forEach(function(w){ existing[w.english.toLowerCase()] = true; });
+  var added = 0, dupSkipped = 0, remain = [];
+  ocr.items.forEach(function(it){
+    var en = it.english.trim(), zh = it.chinese.trim();
+    if(!it.include) return;
+    if(!en || !zh){ remain.push(it); return; }
+    if(existing[en.toLowerCase()]){ dupSkipped++; return; }
+    existing[en.toLowerCase()] = true;
+    words.push({id:++nextId, english:en.slice(0,120), chinese:zh.slice(0,120),
+      starred:!!it.starred, page:0, inWrong:false, wrong:0, correct:0});
+    added++;
+  });
+  if(!added && !dupSkipped){
+    ocr.notice = "选中的条目还缺英文或中文，补全后再点加入。";
+    render(); return;
+  }
+  save();
+  if(remain.length){
+    ocr.items = remain;
+    ocr.notice = "已加入 "+added+" 个词"+(dupSkipped?"，跳过 "+dupSkipped+" 个已有的":"")+
+      "。剩下 "+remain.length+" 条还缺英文或中文，补全后可以再加入。";
+    render(); return;
+  }
+  closeOcr();
+  nb.filter = "mine"; nb.query = "";
+  nb.notice = added
+    ? "已从照片加入 "+added+" 个新词"+(dupSkipped?"，跳过 "+dupSkipped+" 个单词本里已有的":"")+
+      "。发音点喇叭就能听（新词联网发音）。"
+    : "选中的词单词本里都已经有了，没有重复加。";
+  render();
+}
+
 /* ---------- actions ---------- */
 document.addEventListener("click", function(e){
   var btn = e.target.closest("[data-act]");
@@ -563,6 +877,29 @@ document.addEventListener("click", function(e){
   else if(act==="start-study"){ startStudy(val); goTab("study"); }
   else if(act==="start-dict"){ startDict(val); goTab("dictation"); }
   else if(act==="toggle-add"){ nb.showAdd=!nb.showAdd; render(); }
+  else if(act==="toggle-ocr"){
+    if(ocr.status==="idle"){ ocr.status="intro"; ocr.error=""; }
+    else { ocr.cancelled=true; closeOcr(); }
+    render();
+  }
+  else if(act==="pick-photo") document.getElementById("photoFile").click();
+  else if(act==="pick-camera") document.getElementById("cameraFile").click();
+  else if(act==="ocr-cancel"){ ocr.cancelled=true; closeOcr(); nb.notice="已取消识别。"; render(); }
+  else if(act==="ocr-close"){ closeOcr(); render(); }
+  else if(act==="ocr-star"){
+    var oi = Number(btn.getAttribute("data-idx"));
+    if(ocr.items[oi]){ ocr.items[oi].starred=!ocr.items[oi].starred; render(); }
+  }
+  else if(act==="ocr-del"){
+    ocr.items.splice(Number(btn.getAttribute("data-idx")), 1); render();
+  }
+  else if(act==="ocr-add-row"){
+    ocr.items.push({english:"", chinese:"", starred:false, dup:false, include:true});
+    render();
+    var inputs = document.querySelectorAll("[data-ocr-field=english]");
+    if(inputs.length) inputs[inputs.length-1].focus();
+  }
+  else if(act==="ocr-add") addOcrItems();
   else if(act==="filter"){ nb.filter = /^[1-5]$/.test(val) ? Number(val) : val; render(); }
   else if(act==="star"){ var w=byId(id); if(w){ w.starred=!w.starred; save(); render(); } }
   else if(act==="edit"){ nb.editingId=id; nb.confirmDeleteId=null; render(); }
@@ -631,7 +968,7 @@ document.addEventListener("click", function(e){
   else if(act==="cancel-reset"){ nb.confirmReset=false; render(); }
   else if(act==="reset"){
     words = seedWords();
-    study.deck=null; dict.deck=null;
+    study.deck=null; dict.deck=null; closeOcr();
     nb.confirmReset=false; nb.editingId=null; nb.confirmDeleteId=null;
     nb.notice="已恢复初始的 130 个词，错题和进度已清空。";
     save(); render();
@@ -641,9 +978,33 @@ document.addEventListener("click", function(e){
 document.addEventListener("input", function(e){
   if(e.target.id==="search"){ nb.query = e.target.value; render(); }
   if(e.target.id==="dictInput") dict.input = e.target.value;
+  var ocrField = e.target.getAttribute && e.target.getAttribute("data-ocr-field");
+  if(ocrField){
+    var item = ocr.items[Number(e.target.getAttribute("data-idx"))];
+    if(item) item[ocrField] = e.target.value;
+  }
 });
 document.addEventListener("change", function(e){
   if(e.target.id==="autoSpeak") study.auto = e.target.checked;
+  if((e.target.id==="photoFile" || e.target.id==="cameraFile") && e.target.files && e.target.files.length){
+    var picked = e.target.files;
+    e.target.value = "";
+    startOcr(picked);
+    return;
+  }
+  var ocrInclude = e.target.getAttribute && e.target.getAttribute("data-ocr-include");
+  if(ocrInclude!==null && ocrInclude!==undefined){
+    var oItem = ocr.items[Number(ocrInclude)];
+    if(oItem){
+      oItem.include = e.target.checked;
+      var row = e.target.closest(".ocrrow");
+      if(row) row.classList.toggle("off", !oItem.include);
+      var selN = ocr.items.filter(function(it){ return it.include; }).length;
+      var addBtn = document.getElementById("ocrAddBtn");
+      if(addBtn){ addBtn.textContent = "加入选中的 "+selN+" 个词"; addBtn.disabled = !selN; }
+    }
+    return;
+  }
   if(e.target.id==="importFile" && e.target.files && e.target.files[0]){
     var file = e.target.files[0];
     file.text().then(function(text){
