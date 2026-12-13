@@ -186,20 +186,42 @@ function toast(msg){
 
 /* ---------- pronunciation: recorded files first (works offline) ---------- */
 var speakSeq = 0;
+var lastSpeak = { en:"", at:0 };
 function spokenText(en){
   return en.replace(/…/g, ", ").replace(/\bsb\b/gi, "somebody")
            .replace(/\bsth\b/gi, "something").replace(/\//g, " or ").trim();
 }
 function playSrc(src, seq, onDone, onFail){
   var p = document.getElementById("player");
-  p.pause(); p.src = src; p.currentTime = 0;
+  var started = false, failed = false;
+  function fail(){
+    /* Fall back only when nothing was ever heard. Mobile browsers can
+       fire error / reject play() for the interrupted previous clip even
+       though this one plays fine; falling back then reads the word twice. */
+    if(failed || started || seq!==speakSeq) return;
+    failed = true;
+    if(onFail) onFail();
+  }
+  p.pause();
+  p.onplaying = function(){ if(seq===speakSeq) started = true; };
   p.onended = function(){ if(seq===speakSeq && onDone) onDone(); };
-  p.onerror = function(){ if(seq===speakSeq && onFail) onFail(); };
+  p.onerror = fail;
+  p.src = src;
+  try{ p.currentTime = 0; }catch(e){}
   var pr = p.play();
-  if(pr && pr.catch) pr.catch(function(){ if(seq===speakSeq && onFail) onFail(); });
+  if(pr && pr.catch) pr.catch(function(err){
+    if(err && err.name==="AbortError") return; /* interrupted by a newer tap */
+    fail();
+  });
 }
 function speak(en, onDone){
+  /* One tap, one reading: swallow duplicate calls for the same word
+     fired within a blink (double-tap, auto-play plus a manual tap). */
+  var now = Date.now();
+  if(en===lastSpeak.en && now-lastSpeak.at<350) return;
+  lastSpeak = { en:en, at:now };
   var seq = ++speakSeq;
+  if(window.speechSynthesis) speechSynthesis.cancel();
   var recorded = AUDIO[en.trim().toLowerCase()];
   if(recorded){ playSrc(recorded, seq, onDone, function(){ speakOnline(en, seq, onDone); }); return; }
   speakOnline(en, seq, onDone);
@@ -215,6 +237,7 @@ function speakOnline(en, seq, onDone){
 }
 function speakDevice(en, seq, onDone){
   if(seq !== speakSeq) return;
+  document.getElementById("player").pause();
   var synth = window.speechSynthesis;
   if(!synth){ toast("这个词没有录音，离线时读不出来；联网后点喇叭可在线发音。"); if(onDone)onDone(); return; }
   var u = new SpeechSynthesisUtterance(spokenText(en));
@@ -557,7 +580,9 @@ document.addEventListener("click", function(e){
     if(!study.revealed){
       study.revealed=true; render();
       var cur = byId(study.deck[study.index]);
-      if(study.auto && cur) speak(cur.english);
+      /* en-zh already auto-read the word when the card appeared;
+         only zh-en reads it now, at reveal. No word is read twice. */
+      if(study.auto && study.direction==="zh-en" && cur) speak(cur.english);
     }
   }
   else if(act==="answer"){
